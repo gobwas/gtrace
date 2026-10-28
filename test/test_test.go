@@ -299,6 +299,101 @@ func TestBuildTagTrace(t *testing.T) {
 	trace.onSomethingC(context.Background(), Type{})(Type{})
 }
 
+func TestGenericTrace(t *testing.T) {
+	var act []string
+	called := func(s string) {
+		act = append(act, s)
+	}
+	for _, test := range []struct {
+		name string
+		a    GenericTrace[int]
+		b    GenericTrace[int]
+		exp  []string
+	}{
+		{
+			name: "from a",
+			a: GenericTrace[int]{
+				OnValue: func(v int) func(int) {
+					called("a:value")
+					return func(v int) { called("a:done") }
+				},
+				OnPair: func(prev, next int) { called("a:pair") },
+				OnPtr:  func(e *GenericEvent[int]) { called("a:ptr:" + e.Kind) },
+			},
+			exp: []string{"a:value", "a:done", "a:pair", "a:ptr:k"},
+		},
+		{
+			name: "from both",
+			a: GenericTrace[int]{
+				OnValue: func(v int) func(int) {
+					called("a:value")
+					return func(v int) { called("a:done") }
+				},
+			},
+			b: GenericTrace[int]{
+				OnValue: func(v int) func(int) {
+					called("b:value")
+					return func(v int) { called("b:done") }
+				},
+				OnPair: func(prev, next int) { called("b:pair") },
+			},
+			exp: []string{"a:value", "b:value", "a:done", "b:done", "b:pair"},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Cleanup(func() { act = nil })
+			ctx := WithGenericTrace(context.Background(), test.a)
+			ctx = WithGenericTrace(ctx, test.b)
+			trace := ContextGenericTrace[int](ctx)
+			trace.onValue(context.Background(), 1)(2)
+			genericTraceOnPair(context.Background(), trace, 1, 2)
+			trace.onPtr(context.Background(), &GenericEvent[int]{Kind: "k"})
+			if exp := test.exp; !reflect.DeepEqual(act, exp) {
+				t.Fatalf("unexpected calls: %v; want %v", act, exp)
+			}
+		})
+	}
+}
+
+func TestGenericComposeField(t *testing.T) {
+	var act []string
+	called := func(s string) {
+		act = append(act, s)
+	}
+	a := GenericOuterTrace{
+		Inner: GenericTrace[int]{
+			OnPair: func(prev, next int) { called("a:inner") },
+		},
+		OnOuter: func() { called("a:outer") },
+	}
+	b := GenericOuterTrace{
+		Inner: GenericTrace[int]{
+			OnPair: func(prev, next int) { called("b:inner") },
+		},
+	}
+	c := a.Compose(b)
+	c.Inner.onPair(context.Background(), 1, 2)
+	c.onOuter()
+	if exp := []string{"a:inner", "b:inner", "a:outer"}; !reflect.DeepEqual(act, exp) {
+		t.Fatalf("unexpected calls: %v; want %v", act, exp)
+	}
+}
+
+func TestGenericBuildTagTrace(t *testing.T) {
+	t0 := GenericBuildTagTrace[string]{
+		OnValue: func(string) func(string) {
+			panic("must not be called")
+		},
+		OnPair: func(prev, next string) {
+			panic("must not be called")
+		},
+	}
+	trace := t0.Compose(GenericBuildTagTrace[string]{})
+	trace.onValue(context.Background(), "a")("b")
+	trace.onPair(context.Background(), "a", "b")
+	genericBuildTagTraceOnValue(context.Background(), trace, "a")("b")
+}
+
 func BenchmarkBuildTagTrace(b *testing.B) {
 	x := BuildTagTrace{
 		OnSomethingA: func() func() {

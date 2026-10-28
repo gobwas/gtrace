@@ -231,9 +231,12 @@ func main() {
 	}
 	traces := make(map[string]*Trace)
 	for _, item := range pkgItems {
+		params, args := typeParamLists(item.TypeParams)
 		traces[item.Ident.Name] = &Trace{
-			Name: item.Ident.Name,
-			Flag: item.Flag,
+			Name:       item.Ident.Name,
+			TypeParams: params,
+			TypeArgs:   args,
+			Flag:       item.Flag,
 		}
 	}
 	for _, item := range srcItems {
@@ -330,6 +333,28 @@ func scanGenItems(verbose bool, astFile *ast.File) []*GenItem {
 			*ast.ValueSpec:
 			return false
 
+		case *ast.TypeSpec:
+			// Taken whole, not walked: the type parameter list would be
+			// visited before the struct, and leaving a visited node resets
+			// item (see the nil case above). A spec in a grouped declaration
+			// carries its own doc, which the walk would have met first.
+			logf("type spec %q", v.Name.Name)
+			if v.Doc != nil {
+				item = scanComments(logf, item, v.Doc)
+			}
+			if item != nil {
+				st, ok := v.Type.(*ast.StructType)
+				if ok {
+					logf("struct %+v", st)
+					item.Ident = v.Name
+					item.TypeParams = v.TypeParams
+					item.StructType = st
+					items = append(items, item)
+				}
+				item = nil
+			}
+			return false
+
 		case *ast.Ident:
 			logf("ident %q", v.Name)
 			if item != nil {
@@ -338,22 +363,7 @@ func scanGenItems(verbose bool, astFile *ast.File) []*GenItem {
 			return false
 
 		case *ast.CommentGroup:
-			for i, c := range v.List {
-				logf("#%d comment %q", i, c.Text)
-
-				text, ok := TrimConfigComment(c.Text)
-				if ok {
-					if item == nil {
-						item = &GenItem{}
-					}
-					if err := item.ParseComment(text); err != nil {
-						log.Fatalf(
-							"malformed comment string: %q: %v",
-							text, err,
-						)
-					}
-				}
-			}
+			item = scanComments(logf, item, v)
 			return false
 
 		case *ast.StructType:
@@ -371,12 +381,55 @@ func scanGenItems(verbose bool, astFile *ast.File) []*GenItem {
 	return items
 }
 
+// scanComments folds the gtrace directives of a comment group into item,
+// starting one when the group holds a directive and item is nil.
+func scanComments(logf func(string, ...interface{}), item *GenItem, cg *ast.CommentGroup) *GenItem {
+	for i, c := range cg.List {
+		logf("#%d comment %q", i, c.Text)
+
+		text, ok := TrimConfigComment(c.Text)
+		if ok {
+			if item == nil {
+				item = &GenItem{}
+			}
+			if err := item.ParseComment(text); err != nil {
+				log.Fatalf(
+					"malformed comment string: %q: %v",
+					text, err,
+				)
+			}
+		}
+	}
+	return item
+}
+
 func isComposable(info types.Info, traces map[string]*Trace, expr ast.Expr) bool {
 	switch x := expr.(type) {
 	case *ast.Ident:
 		_, ok := traces[x.Name]
 		return ok
-	case *ast.SelectorExpr:
+	case
+		*ast.IndexExpr,
+		*ast.IndexListExpr,
+		*ast.SelectorExpr:
+
+		// An instantiated generic trace of this package: its Compose is in
+		// the generated file, which the type check does not see, so the
+		// traces map answers.
+		var generic ast.Expr
+		switch x := x.(type) {
+		case *ast.IndexExpr:
+			generic = x.X
+		case *ast.IndexListExpr:
+			generic = x.X
+		}
+		if id, ok := generic.(*ast.Ident); ok {
+			if _, ok := traces[id.Name]; ok {
+				return true
+			}
+		}
+		// A trace from another package, instantiated or not: composable when
+		// the type has a Compose method of the generated shape.
 		t := info.TypeOf(x)
 		if t == nil {
 			return false
@@ -495,6 +548,8 @@ type Package struct {
 
 type Trace struct {
 	Name          string
+	TypeParams    string // "[T any]" for a generic trace, else empty.
+	TypeArgs      string // "[T]" for a generic trace, else empty.
 	Hooks         []Hook
 	Flag          GenFlag
 	Nested        bool
@@ -502,6 +557,12 @@ type Trace struct {
 }
 
 func (*Trace) isFuncResult() bool { return true }
+
+// Type is the trace type as used in a declaration: the name with its type
+// arguments.
+func (t *Trace) Type() string {
+	return t.Name + t.TypeArgs
+}
 
 type ComposeField struct {
 	Name string
@@ -591,7 +652,31 @@ func (g *GenConfig) ParseParameter(text string) (err error) {
 type GenItem struct {
 	GenConfig
 	Ident      *ast.Ident
+	TypeParams *ast.FieldList // nil for a non-generic type
 	StructType *ast.StructType
+}
+
+// typeParamLists renders a type parameter list twice: as declared, for the
+// generic function declarations the generated code needs ("[T any, K
+// comparable]"), and as arguments, for every use of the trace type
+// ("[T, K]"). Both are empty for a non-generic type.
+func typeParamLists(fl *ast.FieldList) (params, args string) {
+	if fl == nil || len(fl.List) == 0 {
+		return "", ""
+	}
+	var (
+		ps []string
+		as []string
+	)
+	for _, f := range fl.List {
+		var names []string
+		for _, n := range f.Names {
+			names = append(names, n.Name)
+		}
+		as = append(as, names...)
+		ps = append(ps, strings.Join(names, ", ")+" "+types.ExprString(f.Type))
+	}
+	return "[" + strings.Join(ps, ", ") + "]", "[" + strings.Join(as, ", ") + "]"
 }
 
 func split(s string, c byte) (s1, s2 string) {

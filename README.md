@@ -269,6 +269,23 @@ func (c *Client) ping(ctx context.Context) error {
 }
 ```
 
+### Generics
+
+A trace may take type parameters; its hooks then take and return values of them:
+
+```go
+//gtrace:gen
+//gtrace:set context
+//gtrace:set shortcut
+type EventTrace[T any] struct {
+	OnEvent func(prev, curr T)
+}
+```
+
+The generated methods are methods of `EventTrace[T]`, and the context helpers and shortcuts become generic functions: `WithEventTrace(ctx, t)` infers `T` from `t`, `ContextEventTrace[int](ctx)` names it, and the context key is per instantiation, so `EventTrace[int]` and `EventTrace[string]` in one context do not collide. An instantiated generic trace, from this package or another, composes as a field like any other trace with a `Compose` method.
+
+Stubs of a generic trace (see Build Tags) return their zero values inline, since no package-level stub can name a type parameter.
+
 ### Build Tags
 
 **gtrace** can generate zero-cost tracing helpers when tracing of your app is optional. That is, your client code will remain the same -- composing traces with needed callbacks, calling non-exported versions of _hooks_ (or _shortcuts_) etc. But after compilation calling the tracing helpers would take no CPU time.

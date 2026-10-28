@@ -356,7 +356,7 @@ func (w *Writer) isZero(trace *Trace) {
 	w.newScope(func() {
 		t := w.declare("t")
 		w.line(`// isZero checks whether `, t, ` is empty`)
-		w.line(`func (`, t, ` `, trace.Name, `) isZero() bool {`)
+		w.line(`func (`, t, ` `, trace.Type(), `) isZero() bool {`)
 		w.block(func() {
 			for _, hook := range trace.Hooks {
 				w.line(`if `, t, `.`, hook.Name, ` != nil {`)
@@ -378,8 +378,8 @@ func (w *Writer) compose(trace *Trace) {
 		ret := w.declare("ret")
 		w.line(`// Compose returns a new `, trace.Name, ` which has functional fields composed`)
 		w.line(`// both from `, t, ` and `, x, `.`)
-		w.code(`func (`, t, ` `, trace.Name, `) Compose(`, x, ` `, trace.Name, `) `)
-		w.line(`(`, ret, ` `, trace.Name, `) {`)
+		w.code(`func (`, t, ` `, trace.Type(), `) Compose(`, x, ` `, trace.Type(), `) `)
+		w.line(`(`, ret, ` `, trace.Type(), `) {`)
 		w.block(func() {
 			for _, cf := range trace.ComposeFields {
 				w.line(ret, `.`, cf.Name, ` = `, t, `.`, cf.Name, `.Compose(`, x, `.`, cf.Name, `)`)
@@ -488,6 +488,11 @@ var contextType = (func() types.Type {
 })()
 
 func (w *Writer) stubTrace(id string, t *Trace) (name string) {
+	if t.TypeArgs != "" {
+		// A package-level variable cannot name a type parameter; the zero
+		// value is spelled inline instead.
+		return t.Type() + `{}`
+	}
 	name = tempName("gtrace", "noop", t.Name, id)
 	name = unexported(name)
 	name = w.declare(name)
@@ -532,20 +537,26 @@ func (w *Writer) stubFunc(id string, f *Func) (name string) {
 }
 
 func (w *Writer) stubHook(trace *Trace, hook Hook) {
+	// A generic trace's hooks mention its type parameters, which no
+	// package-level stub can; their stubs return the zero value inline (a
+	// non-nil no-op closure for a func result).
+	generic := trace.TypeParams != ""
 	var stubName string
-	for _, r := range hook.Func.Result {
-		switch x := r.(type) {
-		case *Func:
-			stubName = w.stubFunc(uniqueTraceHookID(trace, hook), x)
-		case *Trace:
-			stubName = w.stubTrace(uniqueTraceID(x), x)
-		default:
-			panic("unexpected result type")
+	if !generic {
+		for _, r := range hook.Func.Result {
+			switch x := r.(type) {
+			case *Func:
+				stubName = w.stubFunc(uniqueTraceHookID(trace, hook), x)
+			case *Trace:
+				stubName = w.stubTrace(uniqueTraceID(x), x)
+			default:
+				panic("unexpected result type")
+			}
 		}
 	}
 	haveNames := haveNames(hook.Func.Params)
 	w.newScope(func() {
-		w.code(`func (`, trace.Name, `) `, unexported(hook.Name))
+		w.code(`func (`, trace.Type(), `) `, unexported(hook.Name))
 		w.code(`(`)
 		if trace.Flag.Has(GenContext) {
 			if haveNames {
@@ -569,7 +580,11 @@ func (w *Writer) stubHook(trace *Trace, hook Hook) {
 		w.line(` {`)
 		if hook.Func.HasResult() {
 			w.block(func() {
-				w.line(`return `, stubName)
+				if generic {
+					w.zeroReturn(hook.Func)
+				} else {
+					w.line(`return `, stubName)
+				}
 			})
 		}
 		w.line(`}`)
@@ -608,7 +623,7 @@ func (w *Writer) stubShortcutFunc(id string, f *Func) (name string) {
 				w.code(` `)
 				w.shortcutFuncSign(x)
 			case *Trace:
-				w.code(` `, x.Name)
+				w.code(` `, x.Type())
 			default:
 				panic("unexpected result type")
 			}
@@ -632,15 +647,19 @@ func (w *Writer) stubHookShortcut(trace *Trace, hook Hook) {
 
 	id := uniqueTraceHookID(trace, hook)
 
+	// See stubHook on generic traces.
+	generic := trace.TypeParams != ""
 	var stubName string
-	for _, r := range hook.Func.Result {
-		switch x := r.(type) {
-		case *Func:
-			stubName = w.stubShortcutFunc(id, x)
-		case *Trace:
-			stubName = w.stubTrace(id, x)
-		default:
-			panic("unexpected result type")
+	if !generic {
+		for _, r := range hook.Func.Result {
+			switch x := r.(type) {
+			case *Func:
+				stubName = w.stubShortcutFunc(id, x)
+			case *Trace:
+				stubName = w.stubTrace(id, x)
+			default:
+				panic("unexpected result type")
+			}
 		}
 	}
 
@@ -648,7 +667,7 @@ func (w *Writer) stubHookShortcut(trace *Trace, hook Hook) {
 	haveNames := haveNames(params)
 
 	w.newScope(func() {
-		w.code(`func `, name)
+		w.code(`func `, name, trace.TypeParams)
 		w.code(`(`)
 		if trace.Flag.Has(GenContext) {
 			if haveNames {
@@ -662,7 +681,7 @@ func (w *Writer) stubHookShortcut(trace *Trace, hook Hook) {
 			t := w.declare("t")
 			w.code(t, ` `)
 		}
-		w.code(trace.Name)
+		w.code(trace.Type())
 
 		for _, p := range params {
 			w.code(`, `)
@@ -677,7 +696,11 @@ func (w *Writer) stubHookShortcut(trace *Trace, hook Hook) {
 		w.line(` {`)
 		if hook.Func.HasResult() {
 			w.block(func() {
-				w.line(`return `, stubName)
+				if generic {
+					w.zeroReturnShortcut(hook.Func)
+				} else {
+					w.line(`return `, stubName)
+				}
 			})
 		}
 		w.line(`}`)
@@ -690,7 +713,7 @@ func (w *Writer) hook(trace *Trace, hook Hook) {
 		x := w.declare("c") // For context's trace.
 		fn := w.declare("fn")
 
-		w.code(`func (`, t, ` `, trace.Name, `) `, unexported(hook.Name))
+		w.code(`func (`, t, ` `, trace.Type(), `) `, unexported(hook.Name))
 
 		w.code(`(`)
 		var ctx string
@@ -710,7 +733,7 @@ func (w *Writer) hook(trace *Trace, hook Hook) {
 		w.line(` {`)
 		w.block(func() {
 			if ctx != "" {
-				w.line(x, ` := Context`, trace.Name, `(`, ctx, `)`)
+				w.line(x, ` := Context`, trace.Type(), `(`, ctx, `)`)
 				w.code(`var fn `)
 				w.funcSignature(hook.Func)
 				w.line()
@@ -771,8 +794,12 @@ func (w *Writer) hookFuncCall(fn *Func, name string, args []string) {
 }
 
 func (w *Writer) context(trace *Trace) {
+	// A generic trace keys the context by instantiation: the key type takes
+	// the same type parameters, so Trace[int] and Trace[string] in one
+	// context do not collide.
+	key := unexported(trace.Name) + `ContextKey`
 	w.line()
-	w.line(`type `, unexported(trace.Name), `ContextKey struct{}`)
+	w.line(`type `, key, trace.TypeParams, ` struct{}`)
 	w.line()
 
 	w.newScope(func() {
@@ -781,14 +808,14 @@ func (w *Writer) context(trace *Trace) {
 			t   = w.declare("t")
 		)
 		w.line(`// With`, trace.Name, ` returns context which has associated `, trace.Name, ` with it.`)
-		w.code(`func With`, trace.Name, `(`)
+		w.code(`func With`, trace.Name, trace.TypeParams, `(`)
 		w.code(ctx, ` context.Context, `)
-		w.code(t, ` `, trace.Name, `) `)
+		w.code(t, ` `, trace.Type(), `) `)
 		w.line(`context.Context {`)
 		w.block(func() {
 			w.line(`return context.WithValue(`, ctx, `,`)
-			w.line("\t", unexported(trace.Name), `ContextKey{},`)
-			w.line("\t", `Context`, trace.Name, `(`, ctx, `).Compose(`, t, `),`)
+			w.line("\t", key, trace.TypeArgs, `{},`)
+			w.line("\t", `Context`, trace.Type(), `(`, ctx, `).Compose(`, t, `),`)
 			w.line(`)`)
 		})
 		w.line(`}`)
@@ -802,11 +829,11 @@ func (w *Writer) context(trace *Trace) {
 		w.line(`// Context`, trace.Name, ` returns `, trace.Name, ` associated with `, ctx, `.`)
 		w.line(`// If there is no `, trace.Name, ` associated with `, ctx, ` then zero value`)
 		w.line(`// of `, trace.Name, ` is returned.`)
-		w.code(`func Context`, trace.Name, `(`, ctx, ` context.Context) `)
-		w.line(trace.Name, ` {`)
+		w.code(`func Context`, trace.Name, trace.TypeParams, `(`, ctx, ` context.Context) `)
+		w.line(trace.Type(), ` {`)
 		w.block(func() {
-			w.code(t, `, _ := ctx.Value(`, unexported(trace.Name), `ContextKey{})`)
-			w.line(`.(`, trace.Name, `)`)
+			w.code(t, `, _ := ctx.Value(`, key, trace.TypeArgs, `{})`)
+			w.line(`.(`, trace.Type(), `)`)
 			w.line(`return `, t)
 		})
 		w.line(`}`)
@@ -912,7 +939,7 @@ func (w *Writer) hookShortcut(trace *Trace, hook Hook) {
 
 	w.newScope(func() {
 		t := w.declare("t")
-		w.code(`func `, name)
+		w.code(`func `, name, trace.TypeParams)
 		w.code(`(`)
 		var ctx string
 		if trace.Flag.Has(GenContext) {
@@ -920,7 +947,7 @@ func (w *Writer) hookShortcut(trace *Trace, hook Hook) {
 			w.code(ctx, ` context.Context`)
 			w.code(`, `)
 		}
-		w.code(t, ` `, trace.Name)
+		w.code(t, ` `, trace.Type())
 
 		var (
 			params = flattenParams(nil, hook.Func.Params)
@@ -1025,7 +1052,30 @@ func (w *Writer) zeroReturn(fn *Func) {
 		})
 		w.line(`}`)
 	case *Trace:
-		w.line(x.Name, `{}`)
+		w.line(x.Type(), `{}`)
+	default:
+		panic("unexpected result type")
+	}
+}
+
+// zeroReturnShortcut is zeroReturn with the shortcut signature: struct
+// parameters flattened into their exported fields.
+func (w *Writer) zeroReturnShortcut(fn *Func) {
+	if !fn.HasResult() {
+		w.line(`return`)
+		return
+	}
+	w.code(`return `)
+	switch x := fn.Result[0].(type) {
+	case *Func:
+		w.shortcutFuncSign(x)
+		w.line(` {`)
+		w.block(func() {
+			w.zeroReturnShortcut(x)
+		})
+		w.line(`}`)
+	case *Trace:
+		w.line(x.Type(), `{}`)
 	default:
 		panic("unexpected result type")
 	}
@@ -1088,7 +1138,7 @@ func (w *Writer) funcResultsFlags(fn *Func, flags flags) {
 			w.code(` `)
 			w.funcSignatureFlags(x, flags)
 		case *Trace:
-			w.code(` `, x.Name)
+			w.code(` `, x.Type())
 		default:
 			panic("unexpected result type")
 		}
@@ -1151,7 +1201,7 @@ func (w *Writer) shortcutFuncResultsFlags(fn *Func, flags flags) {
 			w.code(` `)
 			w.shortcutFuncSignFlags(x, flags)
 		case *Trace:
-			w.code(` `, x.Name)
+			w.code(` `, x.Type())
 		default:
 			panic("unexpected result type")
 		}
